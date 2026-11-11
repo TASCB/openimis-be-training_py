@@ -8,6 +8,7 @@ service layer so audit fields are populated.
 import logging
 
 from django.core.cache import cache
+from django.db import transaction
 from django.http import FileResponse, Http404
 from django.utils import timezone
 from rest_framework import views
@@ -19,15 +20,29 @@ from core.views import check_user_rights
 
 from training.apps import TrainingConfig
 from training.models import (
-    Training, TrainingMaterial, TrainingEvidence,
+    TrainingMaterial, TrainingEvidence,
     TrainingSession, TrainingParticipant, AttendanceStatus, CheckInMethod, Gender,
 )
-from training.services import TrainingMaterialService, TrainingEvidenceService, checkin_open, normalize_phone
+from training.services import (
+    TrainingMaterialService, TrainingEvidenceService, checkin_open, normalize_phone, visible_trainings,
+    scope_to_user_districts,
+)
 
 logger = logging.getLogger(__name__)
 
-CHECKIN_RATE_MAX = 20        # submissions per IP
+CHECKIN_RATE_MAX = 60        # submissions per IP per session
 CHECKIN_RATE_WINDOW = 60     # seconds
+
+
+def _upload_error(upload):
+    allowed = [e.lower().lstrip('.') for e in (TrainingConfig.upload_allowed_extensions or [])]
+    ext = upload.name.rsplit('.', 1)[-1].lower() if '.' in upload.name else ''
+    if allowed and ext not in allowed:
+        return f"Files of type .{ext or '?'} are not accepted. Use one of: {', '.join(allowed)}."
+    max_mb = TrainingConfig.upload_max_mb or 0
+    if max_mb and upload.size > max_mb * 1024 * 1024:
+        return f"The file is larger than {max_mb} MB. Make it smaller and try again."
+    return None
 
 
 class _BaseUploadView(views.APIView):
@@ -41,8 +56,11 @@ class _BaseUploadView(views.APIView):
             upload = request.FILES.get('file')
             if not training_id or not upload:
                 return Response({'success': False, 'error': 'training_id and file are required'}, status=400)
-            if not Training.objects.filter(id=training_id, is_deleted=False).exists():
+            if not visible_trainings(request.user).filter(id=training_id).exists():
                 return Response({'success': False, 'error': 'training not found'}, status=404)
+            file_error = _upload_error(upload)
+            if file_error:
+                return Response({'success': False, 'error': file_error}, status=400)
             payload = {
                 'training_id': training_id,
                 'file': upload,
@@ -77,7 +95,8 @@ class _BaseDownloadView(views.APIView):
     model = None
 
     def get(self, request, uuid):
-        obj = self.model.objects.filter(id=uuid, is_deleted=False).first()
+        obj = scope_to_user_districts(
+            self.model.objects.filter(id=uuid, is_deleted=False), request.user, prefix='training__location').first()
         if not obj or not obj.file:
             raise Http404
         try:
@@ -101,15 +120,13 @@ class TrainingEvidenceDownloadView(_BaseDownloadView):
 # The ONLY unauthenticated endpoint. Scoped by an opaque per-session token; open only while the
 # session runs (``services.checkin_open``); anti-abuse = that window + (phone, session) de-dupe +
 # per-IP rate limit + honeypot.
+def _client_ip(request):
+    return request.META.get('HTTP_X_REAL_IP') or request.META.get('REMOTE_ADDR') or 'anon'
+
+
 def _session_for_token(token):
     return TrainingSession.objects.filter(
         registration_token=token, is_deleted=False).select_related('training').first()
-
-
-def _passes_captcha(data):
-    # Placeholder — to be wired (Turnstile/hCaptcha) here if required. For now
-    # anti-bot relies on the honeypot + per-IP rate limit.
-    return True
 
 
 class TrainingCheckinView(views.APIView):
@@ -142,8 +159,7 @@ class TrainingCheckinView(views.APIView):
         if not checkin_open(session):
             return Response({'error': 'closed'}, status=403)
 
-        ip = request.META.get('REMOTE_ADDR', 'anon')
-        key = f'training:checkin:rl:{ip}'
+        key = f'training:checkin:rl:{token}:{_client_ip(request)}'
         count = cache.get(key, 0)
         if count >= CHECKIN_RATE_MAX:
             return Response({'error': 'rate_limited'}, status=429)
@@ -152,8 +168,6 @@ class TrainingCheckinView(views.APIView):
         data = request.data
         if (data.get('hp') or '').strip():        # honeypot — silently accept bots
             return Response({'ok': True})
-        if not _passes_captcha(data):
-            return Response({'error': 'captcha'}, status=400)
 
         full_name = (data.get('full_name') or '').strip()
         raw_phone = (data.get('phone') or '').strip()
@@ -163,29 +177,30 @@ class TrainingCheckinView(views.APIView):
         if not phone:
             return Response({'error': 'invalid_phone', 'fields': ['phone']}, status=400)
 
-        registered = TrainingParticipant.objects.filter(
-            session=session, is_deleted=False).exclude(phone__isnull=True).values_list('phone', flat=True)
-        if any(normalize_phone(p) == phone for p in registered):
-            return Response({'ok': True, 'already': True})
-
         gender = data.get('gender')
         if gender not in dict(Gender.choices):
             gender = None
 
         audit_user = session.user_created  # attribute to the officer who opened the session
         try:
-            participant = TrainingParticipant(
-                training=session.training, session=session,
-                full_name=full_name[:255], gender=gender, phone=phone[:50],
-                email=((data.get('email') or '').strip()[:255] or None),
-                organization=((data.get('organization') or '').strip()[:255] or None),
-                title=((data.get('title') or '').strip()[:255] or None),
-                attendance_status=AttendanceStatus.ATTENDED,
-                self_registered=True, check_in_method=CheckInMethod.QR,
-                registered_at=timezone.now(),
-            )
-            # HistoryModel.save sets user_created/user_updated from `user`.
-            participant.save(user=audit_user)
+            with transaction.atomic():
+                TrainingSession.objects.select_for_update().filter(id=session.id).first()
+                registered = TrainingParticipant.objects.filter(
+                    session=session, is_deleted=False).exclude(phone__isnull=True).values_list('phone', flat=True)
+                if any(normalize_phone(p) == phone for p in registered):
+                    return Response({'ok': True, 'already': True})
+                participant = TrainingParticipant(
+                    training=session.training, session=session,
+                    full_name=full_name[:255], gender=gender, phone=phone[:50],
+                    email=((data.get('email') or '').strip()[:255] or None),
+                    organization=((data.get('organization') or '').strip()[:255] or None),
+                    title=((data.get('title') or '').strip()[:255] or None),
+                    attendance_status=AttendanceStatus.ATTENDED,
+                    self_registered=True, check_in_method=CheckInMethod.QR,
+                    registered_at=timezone.now(),
+                )
+                # HistoryModel.save sets user_created/user_updated from `user`.
+                participant.save(user=audit_user)
         except Exception as exc:
             logger.error('training self check-in failed', exc_info=exc)
             return Response({'error': 'server_error'}, status=500)

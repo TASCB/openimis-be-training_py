@@ -26,7 +26,7 @@ from training.models import (
     TrainingLevel, TrainingLevelMutation,
     TrainingMutation, TrainingCategoryMutation, TrainerProfileMutation,
     TrainingAssignmentMutation, TrainingParticipantMutation, TrainingSessionMutation,
-    TrainingStatus, TrainerType, AssignmentRole, AssignmentStatus,
+    TrainerType, AssignmentRole, AssignmentStatus,
     AttendanceStatus, Gender,
 )
 from training.services import (
@@ -41,7 +41,6 @@ def _gql_enum(name, choices_cls):
     return graphene.Enum(name, [(c.value, c.value) for c in choices_cls])
 
 
-TrainingStatusEnum = _gql_enum('TrainingStatusInput', TrainingStatus)
 TrainerTypeEnum = _gql_enum('TrainerTypeInput', TrainerType)
 AssignmentRoleEnum = _gql_enum('AssignmentRoleInput', AssignmentRole)
 AssignmentStatusEnum = _gql_enum('AssignmentStatusInput', AssignmentStatus)
@@ -63,7 +62,6 @@ def _journal(mutation_model, fk_name, user, client_mutation_id, obj):
 # Training
 # ===========================================================================
 class CreateTrainingInput(OpenIMISMutation.Input):
-    code = graphene.String(required=False)
     title = graphene.String(required=True)
     description = graphene.String(required=False)
     category_id = graphene.UUID(required=False)
@@ -72,13 +70,10 @@ class CreateTrainingInput(OpenIMISMutation.Input):
     end_datetime = graphene.DateTime(required=True)
     venue = graphene.String(required=False)
     location_id = graphene.Int(required=False)
-    paa_reference = graphene.String(required=False)
-    status = graphene.Field(TrainingStatusEnum, required=False)
     expected_participants = graphene.Int(required=False)
     learning_outcomes = graphene.List(graphene.String, required=False)
     intended_for = graphene.List(graphene.String, required=False)
     # conflict pre-check helpers (not persisted)
-    ignore_conflicts = graphene.Boolean(required=False)
     conflict_trainer_ids = graphene.List(graphene.UUID, required=False)
     conflict_staff_user_ids = graphene.List(graphene.UUID, required=False)
 
@@ -90,7 +85,6 @@ class UpdateTrainingInput(CreateTrainingInput):
 def _enforce_training_conflicts(user, data):
     """Return an error dict if a HARD conflict blocks the save, else None.
     Pops the non-persisted conflict helper keys from ``data`` in all cases."""
-    data.pop('ignore_conflicts', False)  # accepted but never honoured — hard conflicts always block
     trainer_ids = data.pop('conflict_trainer_ids', None)
     staff_ids = data.pop('conflict_staff_user_ids', None)
     if not TrainingConfig.conflict_check_enabled:
@@ -102,7 +96,7 @@ def _enforce_training_conflicts(user, data):
         trainer_ids=trainer_ids, staff_user_ids=staff_ids,
     )
     hard = [c for c in conflicts if c['hard']]
-    if hard:  # hard conflicts always block, regardless of ignore_conflicts
+    if hard:
         return {"success": False, "message": _("training.mutation.hard_conflict"),
                 "detail": " | ".join(c['message'] for c in hard)}
     return None
@@ -285,6 +279,15 @@ class CloseTrainingMutation(_TransitionLogic, BaseMutation):
     _mutation_module = "training"
     _mutation_class = "CloseTrainingMutation"
     _action = 'close'
+
+    class Input(TransitionInput):
+        pass
+
+
+class ReviseTrainingMutation(_TransitionLogic, BaseMutation):
+    _mutation_module = "training"
+    _mutation_class = "ReviseTrainingMutation"
+    _action = 'revise'
 
     class Input(TransitionInput):
         pass

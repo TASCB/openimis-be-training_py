@@ -228,6 +228,10 @@ DEFAULT_CONFIG = {
     'checkin_timezone': 'Africa/Dar_es_Salaam',  # session_date/start_time are wall-clock here
     'checkin_open_minutes_before': 60,
     'checkin_open_minutes_after': 120,
+    # --- Materials / evidence uploads ---
+    'upload_allowed_extensions': ['pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'csv', 'txt',
+                                  'jpg', 'jpeg', 'png'],
+    'upload_max_mb': 20,
     # --- Conflict detection (configurable) ---
     'conflict_check_enabled': True,
     'conflict_hard_types': ['TRAINER', 'VENUE', 'STAFF'],
@@ -313,6 +317,8 @@ class TrainingConfig(AppConfig):
     checkin_timezone = 'Africa/Dar_es_Salaam'
     checkin_open_minutes_before = 60
     checkin_open_minutes_after = 120
+    upload_allowed_extensions = []
+    upload_max_mb = 20
     conflict_check_enabled = True
     conflict_hard_types = []
     conflict_soft_types = []

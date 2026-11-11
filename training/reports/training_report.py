@@ -8,8 +8,8 @@ Run via the core report app: ``/api/report/training_report/pdf/?training_id=<uui
 """
 from django.db.models import Count, F, Q
 
-from training.models import Training, TrainingAssignment, TrainingParticipant, Gender
-from training.services import resolve_paa_reference
+from training.models import TrainingAssignment, TrainingParticipant, Gender
+from training.services import resolve_paa_reference, visible_trainings
 
 from . import brand
 from .reportbro import document, page_parameters, parameter, table, text
@@ -213,7 +213,7 @@ def training_report_query(user, training_id=None, **kwargs):
     """Data for one training. ``training_id`` comes straight off the query string."""
     from core import datetime
 
-    training = (Training.objects.filter(id=training_id, is_deleted=False)
+    training = (visible_trainings(user).filter(id=training_id)
                 .select_related('category', 'location').first()) if training_id else None
     if not training:
         # A missing/unknown id yields an empty but well-formed report rather than a 500.

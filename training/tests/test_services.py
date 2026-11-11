@@ -7,6 +7,8 @@ from django.utils import timezone
 
 from core.test_helpers import LogInHelper
 
+from training.tests.helpers import second_admin
+
 from training.models import (
     Training, TrainingSession, TrainingStatus, AssignmentStatus, AssignmentRole,
 )
@@ -22,6 +24,7 @@ class TrainingServiceTests(TestCase):
         super().setUpClass()
         cls.user = LogInHelper().get_or_create_user_api()
         cls.service = TrainingService(cls.user)
+        cls.approver_service = TrainingService(second_admin('tr_svc_approver'))
         cls.start = timezone.now() + timedelta(days=1)
         cls.end = cls.start + timedelta(hours=3)
 
@@ -60,14 +63,14 @@ class TrainingServiceTests(TestCase):
         res = self.service.create(self._payload('T-FSM2'))
         tid = res['data']['id']
         self.assertTrue(self.service.transition(tid, 'submit')['success'])
-        self.assertTrue(self.service.transition(tid, 'approve')['success'])
+        self.assertTrue(self.approver_service.transition(tid, 'approve')['success'])
         self.assertTrue(self.service.transition(tid, 'schedule')['success'])
         self.assertEqual(Training.objects.get(id=tid).status, TrainingStatus.SCHEDULED)
 
     def _scheduled(self, code, **over):
         tid = self.service.create(self._payload(code, **over))['data']['id']
         for action in ('submit', 'approve', 'schedule'):
-            self.service.transition(tid, action)
+            (self.approver_service if action == 'approve' else self.service).transition(tid, action)
         return tid
 
     def test_reschedule_moves_window_and_logs(self):

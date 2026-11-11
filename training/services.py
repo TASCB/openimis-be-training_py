@@ -17,9 +17,11 @@ from django.utils import timezone
 from django.utils.translation import gettext as _
 
 from core.services import BaseService
-from core.services.utils import output_exception, model_representation, check_authentication
+from core.services.utils import (
+    output_exception, output_result_success, model_representation, check_authentication,
+)
 from core.signals import register_service_signal
-from location.models import Location
+from location.models import Location, LocationManager
 
 from training.apps import TrainingConfig
 from training.models import (
@@ -278,7 +280,15 @@ def checkin_open(session):
     return bool(session.registration_open) or _auto_open_today(session)
 
 
-class TrainingMaterialService(BaseService):
+class _FileService(BaseService):
+    def save_instance(self, obj_):
+        obj_.save(user=self.user, username=self.user.username)
+        dict_repr = model_representation(obj_)
+        dict_repr['file'] = obj_.file.name if obj_.file else None
+        return output_result_success(dict_representation=dict_repr)
+
+
+class TrainingMaterialService(_FileService):
     OBJECT_TYPE = TrainingMaterial
 
     def __init__(self, user, validation_class=TrainingMaterialValidation):
@@ -297,7 +307,7 @@ class TrainingMaterialService(BaseService):
         return super().delete(obj_data)
 
 
-class TrainingEvidenceService(BaseService):
+class TrainingEvidenceService(_FileService):
     OBJECT_TYPE = TrainingEvidence
 
     def __init__(self, user, validation_class=TrainingEvidenceValidation):
@@ -336,12 +346,19 @@ STATUS_TRANSITIONS = {
 # Rescheduling moves the date window without changing status — not a STATUS_TRANSITIONS entry.
 RESCHEDULE_FROM_STATUSES = (TrainingStatus.SCHEDULED,)
 
+EDITABLE_STATUSES = (TrainingStatus.DRAFT, TrainingStatus.REJECTED)
+
+
+def _drop_system_fields(obj_data):
+    for key in ('status', 'code', 'paa_reference'):
+        obj_data.pop(key, None)
+
 
 def _paa_scope(location):
     # Owned by api_etl so a training and an ETL import cannot disagree; absent = mainland behaviour.
     try:
         from api_etl.paa_aliases import get_paa_scope
-    except Exception:
+    except ImportError:
         return None
     return get_paa_scope(name=location.name, code=location.code)
 
@@ -360,6 +377,66 @@ def resolve_paa_reference(location):
     return district.name if district else None
 
 
+def scope_to_user_districts(queryset, user, prefix='location'):
+    if user is None or getattr(user, 'is_anonymous', True):
+        return queryset.none()
+    if getattr(user, 'is_imis_admin', False):
+        return queryset
+    interactive = getattr(user, '_u', user)  # core.User wraps the InteractiveUser that holds districts
+    return queryset.filter(LocationManager().build_user_location_filter_query(interactive, prefix=prefix))
+
+
+def visible_trainings(user):
+    return scope_to_user_districts(Training.objects.filter(is_deleted=False), user)
+
+
+APPROVAL_FLOW_CODE = 'TRAINING_APPROVAL'
+
+
+def _pending_approval(training):
+    try:
+        from approval.models import ApprovalRequest, RequestStatus
+    except ImportError:
+        return None
+    from django.contrib.contenttypes.models import ContentType
+    request = (ApprovalRequest.objects
+               .filter(content_type=ContentType.objects.get_for_model(Training), object_id=str(training.pk),
+                       status=RequestStatus.PENDING, is_deleted=False)
+               .order_by('-requested_at').first())
+    if not request:
+        return None
+    step = request.steps.filter(order=request.current_step_order, is_deleted=False).first()
+    return (request, step) if step else None
+
+
+def _prepared_by(training, user):
+    if training.user_created_id and training.user_created_id == getattr(user, 'id', None):
+        return True
+    pending = _pending_approval(training)
+    return bool(pending and pending[0].requested_by_id == getattr(user, 'id', None))
+
+
+def _approval_summary(training, user):
+    def day(value):
+        return value.strftime('%d %b %Y') if value else ''
+
+    details = [
+        ('Code', training.code),
+        ('Training Area', training.category.name if training.category_id else ''),
+        ('Training level', f'{training.level.code} — {training.level.name}' if training.level_id else ''),
+        ('Dates', f'{day(training.start_datetime)} to {day(training.end_datetime)}'),
+        ('Venue', training.venue or ''),
+        ('PAA', training.paa_reference or ''),
+        ('Expected participants', str(training.expected_participants or '')),
+        ('Submitted by', getattr(user, 'username', '')),
+    ]
+    return {
+        'title': training.title,
+        'reference_code': training.code,
+        'details': [{'label': label, 'value': value} for label, value in details if value],
+    }
+
+
 class TrainingService(BaseService):
     OBJECT_TYPE = Training
 
@@ -369,12 +446,23 @@ class TrainingService(BaseService):
     @register_service_signal('training_service.create')
     @transaction.atomic
     def create(self, obj_data):
+        _drop_system_fields(obj_data)
+        obj_data['status'] = TrainingStatus.DRAFT
         self._assign_code(obj_data)
         self._assign_paa_reference(obj_data)
         return super().create(obj_data)
 
     @register_service_signal('training_service.update')
     def update(self, obj_data):
+        _drop_system_fields(obj_data)
+        training = visible_trainings(self.user).filter(id=obj_data.get('id')).first()
+        if not training:
+            return {"success": False, "message": _("training.validation.not_found"), "detail": str(obj_data.get('id'))}
+        if training.status not in EDITABLE_STATUSES:
+            return {"success": False,
+                    "message": _("This training can be edited only while it is Draft or Rejected. "
+                                 "Use Reschedule to change its dates."),
+                    "detail": training.status}
         self._assign_paa_reference(obj_data)
         return super().update(obj_data)
 
@@ -395,6 +483,13 @@ class TrainingService(BaseService):
 
     @register_service_signal('training_service.delete')
     def delete(self, obj_data):
+        training = visible_trainings(self.user).filter(id=obj_data.get('id')).first()
+        if not training:
+            return {"success": False, "message": _("training.validation.not_found"), "detail": str(obj_data.get('id'))}
+        if training.status not in EDITABLE_STATUSES:
+            return {"success": False,
+                    "message": _("Only a Draft or Rejected training can be deleted. Cancel it instead."),
+                    "detail": training.status}
         return super().delete(obj_data)
 
     @register_service_signal('training_service.transition')
@@ -404,7 +499,7 @@ class TrainingService(BaseService):
             if action not in STATUS_TRANSITIONS:
                 return {"success": False, "message": _("training.validation.unknown_action"),
                         "detail": action}
-            training = Training.objects.filter(id=training_id, is_deleted=False).first()
+            training = visible_trainings(self.user).filter(id=training_id).first()
             if not training:
                 return {"success": False, "message": _("training.validation.not_found"),
                         "detail": str(training_id)}
@@ -421,21 +516,61 @@ class TrainingService(BaseService):
                     return {"success": False,
                             "message": _("training.validation.hard_conflict"),
                             "detail": " | ".join(c['message'] for c in hard)}
-            if action == 'reject' and ctx.get('reason'):
-                training.json_ext = {**(training.json_ext or {}), 'reject_reason': ctx['reason']}
+            reason = (ctx.get('reason') or '').strip()
+            if action == 'reject' and not reason:
+                return {"success": False,
+                        "message": _("Give the reason for rejecting, so the officer knows what to fix.")}
+            if action == 'approve' and _prepared_by(training, self.user):
+                return {"success": False,
+                        "message": _("You created or submitted this training, so another person must approve it.")}
+            if action in ('approve', 'reject'):
+                pending = _pending_approval(training)
+                if pending:
+                    return self._decide_in_engine(training, *pending, action, reason)
+            json_ext = dict(training.json_ext or {})
+            if action == 'reject':
+                json_ext['reject_reason'] = reason
+            elif action in ('approve', 'submit'):
+                json_ext.pop('reject_reason', None)
+            training.json_ext = json_ext
             training.status = to_state
             training.save(username=self.user.username)
+            if action == 'submit':
+                self._request_approval(training)
             return {"success": True, "message": _("training.transition.success"),
                     "data": model_representation(training)}
         except Exception as exc:
             return output_exception(model_name=self.OBJECT_TYPE.__name__, method="transition", exception=exc)
+
+    def _request_approval(self, training):
+        try:
+            from approval.services import ApprovalService
+        except ImportError:
+            return
+        if _pending_approval(training):
+            return
+        res = ApprovalService(self.user).request_approval(
+            training, APPROVAL_FLOW_CODE, summary=_approval_summary(training, self.user))
+        if not (res or {}).get('success'):
+            logger.warning("training %s: approval request not raised (%s)", training.code, (res or {}).get('detail'))
+
+    def _decide_in_engine(self, training, request, step, action, reason):
+        from approval.services import ApprovalService
+        engine = ApprovalService(self.user)
+        decide = engine.approve if action == 'approve' else engine.reject
+        res = decide(str(request.id), str(step.id), comment=reason or None) or {}
+        if not res.get('success'):
+            return {"success": False, "message": res.get('message'), "detail": res.get('detail')}
+        training.refresh_from_db()  # the approval adapter has applied the decision
+        return {"success": True, "message": _("training.transition.success"),
+                "data": model_representation(training)}
 
     @register_service_signal('training_service.reschedule')
     @transaction.atomic
     def reschedule(self, training_id, start, end, reason=None):
         """Move a scheduled training to a new window, keeping its status."""
         try:
-            training = Training.objects.filter(id=training_id, is_deleted=False).first()
+            training = visible_trainings(self.user).filter(id=training_id).first()
             if not training:
                 return {"success": False, "message": _("training.validation.not_found"),
                         "detail": str(training_id)}
@@ -617,7 +752,7 @@ class TrainingSummaryService:
         week_start = (now - timedelta(days=now.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
         week_end = week_start + timedelta(days=7)
 
-        qs = Training.objects.filter(is_deleted=False)
+        qs = visible_trainings(self.user)
         if location_id:
             qs = qs.filter(location_id=location_id)
         if date_from:

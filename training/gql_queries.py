@@ -132,8 +132,20 @@ class TrainerProfileGQLType(DjangoObjectType):
         connection_class = ExtendedConnection
 
 
+def _str_list(value):
+    return [str(v) for v in value] if isinstance(value, list) else []
+
+
 class TrainingGQLType(DjangoObjectType):
     uuid = graphene.String(source='uuid')
+    learning_outcomes = graphene.List(graphene.String)
+    intended_for = graphene.List(graphene.String)
+
+    def resolve_learning_outcomes(self, info):
+        return _str_list(self.learning_outcomes)
+
+    def resolve_intended_for(self, info):
+        return _str_list(self.intended_for)
 
     class Meta:
         model = Training
@@ -251,7 +263,6 @@ class TrainingSessionGQLType(DjangoObjectType):
 
 class TrainingMaterialGQLType(DjangoObjectType):
     uuid = graphene.String(source='uuid')
-    file_url = graphene.String()
 
     class Meta:
         model = TrainingMaterial
@@ -266,16 +277,9 @@ class TrainingMaterialGQLType(DjangoObjectType):
         }
         connection_class = ExtendedConnection
 
-    def resolve_file_url(self, info):
-        try:
-            return self.file.url if self.file else None
-        except Exception:
-            return None
-
 
 class TrainingEvidenceGQLType(DjangoObjectType):
     uuid = graphene.String(source='uuid')
-    file_url = graphene.String()
 
     class Meta:
         model = TrainingEvidence
@@ -290,12 +294,6 @@ class TrainingEvidenceGQLType(DjangoObjectType):
             "version": ["exact"],
         }
         connection_class = ExtendedConnection
-
-    def resolve_file_url(self, info):
-        try:
-            return self.file.url if self.file else None
-        except Exception:
-            return None
 
 
 # --- Non-model types -------------------------------------------------------

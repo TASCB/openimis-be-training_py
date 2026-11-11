@@ -29,12 +29,14 @@ from training.gql_queries import (
     TrainingConflictGQLType, TrainingSummaryGQLType,
     StatusCountGQLType, CategoryCountGQLType,
 )
-from training.services import ConflictService, TrainingSummaryService, resolve_paa_reference
+from training.services import (
+    ConflictService, TrainingSummaryService, resolve_paa_reference, scope_to_user_districts,
+)
 from training.gql_mutations import (
     CreateTrainingMutation, UpdateTrainingMutation, DeleteTrainingMutation,
     SubmitTrainingMutation, ApproveTrainingMutation, RejectTrainingMutation,
     ScheduleTrainingMutation, StartTrainingMutation, CompleteTrainingMutation,
-    CancelTrainingMutation, CloseTrainingMutation, RescheduleTrainingMutation,
+    CancelTrainingMutation, CloseTrainingMutation, ReviseTrainingMutation, RescheduleTrainingMutation,
     CreateTrainingCategoryMutation, UpdateTrainingCategoryMutation, DeleteTrainingCategoryMutation,
     CreateParticipantCategoryMutation, UpdateParticipantCategoryMutation, DeleteParticipantCategoryMutation,
     CreateJobTitleMutation, UpdateJobTitleMutation, DeleteJobTitleMutation,
@@ -50,6 +52,10 @@ from training.gql_mutations import (
 def _check(user, perms):
     if type(user) is AnonymousUser or not user.id or not user.has_perms(perms):
         raise PermissionDenied(_("unauthorized"))
+
+
+def _in_user_districts(queryset, info):
+    return scope_to_user_districts(queryset, info.context.user, prefix='training__location')
 
 
 def _location_filter(parent_location, parent_location_level):
@@ -144,7 +150,8 @@ class Query(graphene.ObjectType):
             filters.append(_location_filter(kwargs['parent_location'], kwargs.get('parent_location_level')))
         # .distinct() guards against duplicate rows when filtering across the
         # reverse `assignments` relation (e.g. assignments_Trainer_Id).
-        return gql_optimizer.query(Training.objects.filter(*filters).distinct(), info)
+        qs = scope_to_user_districts(Training.objects.filter(*filters), info.context.user)
+        return gql_optimizer.query(qs.distinct(), info)
 
     def resolve_training_category(self, info, **kwargs):
         _check(info.context.user, TrainingConfig.gql_training_category_search_perms)
@@ -182,7 +189,7 @@ class Query(graphene.ObjectType):
 
     def resolve_training_assignment(self, info, **kwargs):
         _check(info.context.user, TrainingConfig.gql_assignment_search_perms)
-        return gql_optimizer.query(TrainingAssignment.objects.filter(is_deleted=False), info)
+        return gql_optimizer.query(_in_user_districts(TrainingAssignment.objects.filter(is_deleted=False), info), info)
 
     def resolve_training_participant(self, info, **kwargs):
         _check(info.context.user, TrainingConfig.gql_participant_search_perms)
@@ -191,23 +198,24 @@ class Query(graphene.ObjectType):
         parent_location_level = kwargs.get('parent_location_level')
         if parent_location is not None and parent_location_level is not None:
             filters.append(_location_filter(parent_location, parent_location_level))
-        return gql_optimizer.query(TrainingParticipant.objects.filter(*filters).distinct(), info)
+        qs = _in_user_districts(TrainingParticipant.objects.filter(*filters), info)
+        return gql_optimizer.query(qs.distinct(), info)
 
     def resolve_training_session(self, info, **kwargs):
         _check(info.context.user, TrainingConfig.gql_session_search_perms)
-        return gql_optimizer.query(TrainingSession.objects.filter(is_deleted=False), info)
+        return gql_optimizer.query(_in_user_districts(TrainingSession.objects.filter(is_deleted=False), info), info)
 
     def resolve_training_material(self, info, **kwargs):
         _check(info.context.user, TrainingConfig.gql_material_search_perms)
-        return gql_optimizer.query(TrainingMaterial.objects.filter(is_deleted=False), info)
+        return gql_optimizer.query(_in_user_districts(TrainingMaterial.objects.filter(is_deleted=False), info), info)
 
     def resolve_training_evidence(self, info, **kwargs):
         _check(info.context.user, TrainingConfig.gql_evidence_search_perms)
-        return gql_optimizer.query(TrainingEvidence.objects.filter(is_deleted=False), info)
+        return gql_optimizer.query(_in_user_districts(TrainingEvidence.objects.filter(is_deleted=False), info), info)
 
     def resolve_training_calendar(self, info, date_from, date_to, **kwargs):
         _check(info.context.user, TrainingConfig.gql_dashboard_view_perms)
-        qs = (Training.objects.filter(is_deleted=False)
+        qs = (scope_to_user_districts(Training.objects.filter(is_deleted=False), info.context.user)
               .filter(start_datetime__lt=date_to, end_datetime__gt=date_from))
         if kwargs.get('status'):
             qs = qs.filter(status=kwargs['status'])
@@ -265,6 +273,7 @@ class Mutation(graphene.ObjectType):
     complete_training = CompleteTrainingMutation.Field()
     cancel_training = CancelTrainingMutation.Field()
     close_training = CloseTrainingMutation.Field()
+    revise_training = ReviseTrainingMutation.Field()
     reschedule_training = RescheduleTrainingMutation.Field()
     # Category
     create_training_category = CreateTrainingCategoryMutation.Field()
