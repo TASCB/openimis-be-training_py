@@ -1,5 +1,6 @@
 """GraphQL object types for the Training module."""
 import graphene
+from django.urls import reverse
 from graphene_django import DjangoObjectType
 
 from core import ExtendedConnection
@@ -385,6 +386,10 @@ class TrainingSessionGQLType(DjangoObjectType):
 
 class TrainingMaterialGQLType(DjangoObjectType):
     uuid = graphene.String(source='uuid')
+    file_url = graphene.String(description="Download address; checks the right and the district")
+
+    def resolve_file_url(root, info):
+        return reverse('training_material_download', args=[root.id]) if root.file else None
 
     class Meta:
         model = TrainingMaterial
@@ -402,6 +407,10 @@ class TrainingMaterialGQLType(DjangoObjectType):
 
 class TrainingEvidenceGQLType(DjangoObjectType):
     uuid = graphene.String(source='uuid')
+    file_url = graphene.String(description="Download address; checks the right and the district")
+
+    def resolve_file_url(root, info):
+        return reverse('training_evidence_download', args=[root.id]) if root.file else None
 
     class Meta:
         model = TrainingEvidence
