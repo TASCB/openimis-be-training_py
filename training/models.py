@@ -80,6 +80,21 @@ class CheckInMethod(models.TextChoices):
     QR = 'QR', _('QR self check-in')
 
 
+class QuestionSetType(models.TextChoices):
+    BASELINE = 'BASELINE', _('Before the training')
+    EVALUATION = 'EVALUATION', _('Evaluation')
+    TRAINER_FEEDBACK = 'TRAINER_FEEDBACK', _('Trainer feedback')
+    SAFEGUARDS = 'SAFEGUARDS', _('Environmental and social safeguards')
+
+
+class AnswerType(models.TextChoices):
+    YES_NO = 'YES_NO', _('Yes or no')
+    RATING = 'RATING', _('Rating 1 to 5')
+    NUMBER = 'NUMBER', _('Number')
+    CHOICE = 'CHOICE', _('One from a list')
+    TEXT = 'TEXT', _('Text')
+
+
 class TrainingCategory(HistoryModel):
     """TASAF programme / business area a training belongs to (configurable)."""
     code = models.CharField(max_length=255, blank=False, null=False)
@@ -181,6 +196,64 @@ class JobTitle(HistoryModel):
         return self.name
 
 
+class TrainingTopic(HistoryModel):
+    code = models.CharField(max_length=50, blank=False, null=False)
+    name = models.CharField(max_length=255, blank=False, null=False)
+    name_sw = models.CharField(max_length=255, blank=True, null=True)
+    description = models.TextField(blank=True, null=True)
+    sequence = models.IntegerField(default=0)
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=['code']),
+            models.Index(fields=['sequence']),
+            models.Index(fields=['is_active']),
+        ]
+
+    def __str__(self):
+        return f'{self.code} - {self.name}'
+
+
+class QuestionSet(HistoryModel):
+    code = models.CharField(max_length=50, blank=False, null=False)
+    name = models.CharField(max_length=255, blank=False, null=False)
+    name_sw = models.CharField(max_length=255, blank=True, null=True)
+    set_type = models.CharField(
+        max_length=30, choices=QuestionSetType.choices, default=QuestionSetType.EVALUATION)
+    description = models.TextField(blank=True, null=True)
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=['code']),
+            models.Index(fields=['set_type']),
+            models.Index(fields=['is_active']),
+        ]
+
+    def __str__(self):
+        return f'{self.code} - {self.name}'
+
+
+class Question(HistoryModel):
+    question_set = models.ForeignKey(
+        QuestionSet, on_delete=models.DO_NOTHING, related_name='questions')
+    sequence = models.IntegerField(default=0)
+    text = models.TextField(blank=False, null=False)
+    text_sw = models.TextField(blank=True, null=True)
+    answer_type = models.CharField(
+        max_length=20, choices=AnswerType.choices, default=AnswerType.YES_NO)
+    choices = models.JSONField(default=list, blank=True, null=True)
+    is_required = models.BooleanField(default=True)
+    action_answer = models.CharField(max_length=255, blank=True, null=True)
+
+    class Meta:
+        indexes = [models.Index(fields=['question_set', 'sequence'])]
+
+    def __str__(self):
+        return self.text
+
+
 class TrainerProfile(HistoryModel):
     """Reusable trainer profile (internal staff or external)."""
     code = models.CharField(max_length=255, blank=False, null=False)
@@ -224,6 +297,7 @@ class Training(HistoryModel):
     level = models.ForeignKey(
         TrainingLevel, on_delete=models.DO_NOTHING, blank=True, null=True,
         related_name='trainings')
+    topics = models.ManyToManyField(TrainingTopic, blank=True, related_name='trainings')
     start_datetime = DateTimeField(blank=False, null=False)
     end_datetime = DateTimeField(blank=False, null=False)
     venue = models.CharField(max_length=255, blank=True, null=True)
@@ -369,6 +443,36 @@ class TrainingParticipant(HistoryModel):
         return f'{self.full_name} @ {self.training_id}'
 
 
+class QuestionResponse(HistoryModel):
+    training = models.ForeignKey(
+        Training, on_delete=models.DO_NOTHING, related_name='question_responses')
+    question_set = models.ForeignKey(
+        QuestionSet, on_delete=models.DO_NOTHING, related_name='responses')
+    participant = models.ForeignKey(
+        TrainingParticipant, on_delete=models.DO_NOTHING, blank=True, null=True,
+        related_name='question_responses')
+    respondent_name = models.CharField(max_length=255, blank=True, null=True)
+    needs_action = models.BooleanField(default=False)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=['training', 'question_set']),
+            models.Index(fields=['needs_action']),
+        ]
+
+
+class QuestionAnswer(UUIDModel):
+    response = models.ForeignKey(QuestionResponse, on_delete=models.CASCADE, related_name='answers')
+    question = models.ForeignKey(Question, on_delete=models.DO_NOTHING, related_name='answers')
+    value = models.TextField()
+    needs_action = models.BooleanField(default=False)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['response', 'question'], name='training_one_answer_per_question'),
+        ]
+
+
 class TrainingMaterial(HistoryModel):
     """A file attached to a training before/while it runs (agenda, slides, ...)."""
     training = models.ForeignKey(
@@ -426,6 +530,26 @@ class JobTitleMutation(UUIDModel, ObjectMutation):
 class TrainingLevelMutation(UUIDModel, ObjectMutation):
     training_level = models.ForeignKey(TrainingLevel, models.DO_NOTHING, related_name='mutations')
     mutation = models.ForeignKey(MutationLog, models.DO_NOTHING, related_name='training_levels')
+
+
+class TrainingTopicMutation(UUIDModel, ObjectMutation):
+    training_topic = models.ForeignKey(TrainingTopic, models.DO_NOTHING, related_name='mutations')
+    mutation = models.ForeignKey(MutationLog, models.DO_NOTHING, related_name='training_topics')
+
+
+class QuestionSetMutation(UUIDModel, ObjectMutation):
+    question_set = models.ForeignKey(QuestionSet, models.DO_NOTHING, related_name='mutations')
+    mutation = models.ForeignKey(MutationLog, models.DO_NOTHING, related_name='question_sets')
+
+
+class QuestionMutation(UUIDModel, ObjectMutation):
+    question = models.ForeignKey(Question, models.DO_NOTHING, related_name='mutations')
+    mutation = models.ForeignKey(MutationLog, models.DO_NOTHING, related_name='questions')
+
+
+class QuestionResponseMutation(UUIDModel, ObjectMutation):
+    question_response = models.ForeignKey(QuestionResponse, models.DO_NOTHING, related_name='mutations')
+    mutation = models.ForeignKey(MutationLog, models.DO_NOTHING, related_name='question_responses')
 
 
 class ParticipantCategoryMutation(UUIDModel, ObjectMutation):

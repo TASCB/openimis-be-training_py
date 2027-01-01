@@ -4,12 +4,15 @@ from graphene_django import DjangoObjectType
 
 from core import ExtendedConnection
 from location.models import Location
+from training.apps import TrainingConfig
 from training.models import (
     Training, TrainingCategory, TrainerProfile,
     TrainingAssignment, TrainingParticipant, TrainingMaterial, TrainingEvidence,
     TrainingSession, ParticipantCategory, JobTitle, StaffUserGroup, TrainingLevel,
+    TrainingTopic, QuestionSet, Question, QuestionResponse, QuestionAnswer,
 )
-from training.services import checkin_open, resolve_paa_reference
+from training.services import ANSWERS_OPEN, checkin_open, resolve_paa_reference, scope_to_user_districts
+from training.validations import question_set_has_answers
 
 
 class TrainingCategoryGQLType(DjangoObjectType):
@@ -56,6 +59,24 @@ class TrainingLevelGQLType(DjangoObjectType):
 
     class Meta:
         model = TrainingLevel
+        interfaces = (graphene.relay.Node,)
+        filter_fields = {
+            "id": ["exact"],
+            "code": ["exact", "istartswith", "icontains", "iexact"],
+            "name": ["exact", "istartswith", "icontains", "iexact"],
+            "sequence": ["exact", "lt", "lte", "gt", "gte"],
+            "is_active": ["exact"],
+            "is_deleted": ["exact"],
+            "version": ["exact"],
+        }
+        connection_class = ExtendedConnection
+
+
+class TrainingTopicGQLType(DjangoObjectType):
+    uuid = graphene.String(source='uuid')
+
+    class Meta:
+        model = TrainingTopic
         interfaces = (graphene.relay.Node,)
         filter_fields = {
             "id": ["exact"],
@@ -136,10 +157,110 @@ def _str_list(value):
     return [str(v) for v in value] if isinstance(value, list) else []
 
 
+class QuestionSetGQLType(DjangoObjectType):
+    uuid = graphene.String(source='uuid')
+    set_type = graphene.String()
+    question_count = graphene.Int()
+    has_answers = graphene.Boolean()
+
+    def resolve_question_count(self, info):
+        return self.questions.filter(is_deleted=False).count()
+
+    def resolve_has_answers(self, info):
+        return question_set_has_answers(self.id)
+
+    class Meta:
+        model = QuestionSet
+        interfaces = (graphene.relay.Node,)
+        filter_fields = {
+            "id": ["exact"],
+            "code": ["exact", "istartswith", "icontains", "iexact"],
+            "name": ["exact", "istartswith", "icontains", "iexact"],
+            "set_type": ["exact", "in"],
+            "is_active": ["exact"],
+            "is_deleted": ["exact"],
+            "version": ["exact"],
+        }
+        connection_class = ExtendedConnection
+
+
+class QuestionGQLType(DjangoObjectType):
+    uuid = graphene.String(source='uuid')
+    answer_type = graphene.String()
+    choices = graphene.List(graphene.String)
+
+    def resolve_choices(self, info):
+        return _str_list(self.choices)
+
+    class Meta:
+        model = Question
+        interfaces = (graphene.relay.Node,)
+        filter_fields = {
+            "id": ["exact"],
+            "question_set_id": ["exact"],
+            "answer_type": ["exact"],
+            "is_deleted": ["exact"],
+            "version": ["exact"],
+        }
+        connection_class = ExtendedConnection
+
+
+def _own_answers(queryset, info, training):
+    """Trainings, questions and question sets also lead to answers, past the check of the questionResponse query."""
+    user = info.context.user
+    if not user.has_perms(TrainingConfig.gql_question_response_search_perms):
+        return queryset.none()
+    return scope_to_user_districts(queryset, user, prefix=f'{training}__location')
+
+
+class QuestionAnswerGQLType(DjangoObjectType):
+    @classmethod
+    def get_queryset(cls, queryset, info):
+        return _own_answers(queryset, info, 'response__training')
+
+    class Meta:
+        model = QuestionAnswer
+        fields = ('id', 'question', 'value', 'needs_action')
+
+
+class QuestionResponseGQLType(DjangoObjectType):
+    uuid = graphene.String(source='uuid')
+    answers = graphene.List(QuestionAnswerGQLType)
+
+    def resolve_answers(self, info):
+        return self.answers.select_related('question').order_by('question__sequence', 'question__date_created')
+
+    @classmethod
+    def get_queryset(cls, queryset, info):
+        return _own_answers(queryset, info, 'training')
+
+    class Meta:
+        model = QuestionResponse
+        interfaces = (graphene.relay.Node,)
+        filter_fields = {
+            "id": ["exact"],
+            "training_id": ["exact"],
+            "question_set_id": ["exact"],
+            "question_set__set_type": ["exact"],
+            "needs_action": ["exact"],
+            "is_deleted": ["exact"],
+            "version": ["exact"],
+        }
+        connection_class = ExtendedConnection
+
+
 class TrainingGQLType(DjangoObjectType):
     uuid = graphene.String(source='uuid')
     learning_outcomes = graphene.List(graphene.String)
     intended_for = graphene.List(graphene.String)
+    topics = graphene.List(TrainingTopicGQLType)
+    answerable_set_types = graphene.List(graphene.String)
+
+    def resolve_answerable_set_types(self, info):
+        return [set_type for set_type, statuses in ANSWERS_OPEN.items() if self.status in statuses]
+
+    def resolve_topics(self, info):
+        return self.topics.order_by('sequence', 'name')
 
     def resolve_learning_outcomes(self, info):
         return _str_list(self.learning_outcomes)
@@ -160,6 +281,7 @@ class TrainingGQLType(DjangoObjectType):
             "category_id": ["exact"],
             "level_id": ["exact"],
             "level__code": ["exact", "in"],
+            "topics__id": ["exact"],
             "location_id": ["exact"],
             # reverse relation → GraphQL arg "assignments_Trainer_Id" (searcher trainer filter)
             "assignments__trainer__id": ["exact"],
@@ -305,6 +427,13 @@ class TrainingConflictGQLType(graphene.ObjectType):
     conflicting_training_code = graphene.String()
     subject_id = graphene.String()
     subject_label = graphene.String()
+
+
+class TrainingStaffGQLType(graphene.ObjectType):
+    id = graphene.String()
+    username = graphene.String()
+    other_names = graphene.String()
+    last_name = graphene.String()
 
 
 class StatusCountGQLType(graphene.ObjectType):

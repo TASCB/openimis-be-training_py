@@ -19,6 +19,7 @@ from training.models import (
     Training, TrainingCategory, TrainerProfile,
     TrainingAssignment, TrainingParticipant, TrainingMaterial, TrainingEvidence,
     TrainingSession, ParticipantCategory, JobTitle, StaffUserGroup, TrainingLevel,
+    TrainingTopic, QuestionSet, Question, QuestionResponse,
 )
 from training.gql_queries import (
     JobTitleGQLType, StaffUserGroupGQLType, TrainingLevelGQLType,
@@ -28,9 +29,10 @@ from training.gql_queries import (
     TrainingMaterialGQLType, TrainingEvidenceGQLType,
     TrainingConflictGQLType, TrainingSummaryGQLType,
     StatusCountGQLType, CategoryCountGQLType,
+    TrainingTopicGQLType, QuestionSetGQLType, QuestionGQLType, QuestionResponseGQLType, TrainingStaffGQLType,
 )
 from training.services import (
-    ConflictService, TrainingSummaryService, resolve_paa_reference, scope_to_user_districts,
+    ConflictService, TrainingSummaryService, resolve_paa_reference, scope_to_user_districts, search_staff,
 )
 from training.gql_mutations import (
     CreateTrainingMutation, UpdateTrainingMutation, DeleteTrainingMutation,
@@ -46,6 +48,10 @@ from training.gql_mutations import (
     CreateTrainingParticipantMutation, UpdateTrainingParticipantMutation, DeleteTrainingParticipantMutation,
     CreateTrainingSessionMutation, UpdateTrainingSessionMutation, DeleteTrainingSessionMutation,
     DeleteTrainingMaterialMutation, DeleteTrainingEvidenceMutation,
+    CreateTrainingTopicMutation, UpdateTrainingTopicMutation, DeleteTrainingTopicMutation,
+    CreateQuestionSetMutation, UpdateQuestionSetMutation, DeleteQuestionSetMutation,
+    CreateQuestionMutation, UpdateQuestionMutation, DeleteQuestionMutation,
+    CreateQuestionResponseMutation, DeleteQuestionResponseMutation,
 )
 
 
@@ -56,6 +62,15 @@ def _check(user, perms):
 
 def _in_user_districts(queryset, info):
     return scope_to_user_districts(queryset, info.context.user, prefix='training__location')
+
+
+def _list_filters(kwargs):
+    filters = [] if kwargs.get('show_deleted') else [Q(is_deleted=False)]
+    client_mutation_id = kwargs.get('client_mutation_id')
+    if client_mutation_id:
+        wait_for_mutation(client_mutation_id)
+        filters.append(Q(mutations__mutation__client_mutation_id=client_mutation_id))
+    return filters
 
 
 def _location_filter(parent_location, parent_location_level):
@@ -85,6 +100,19 @@ class Query(graphene.ObjectType):
     training_level = OrderedDjangoFilterConnectionField(
         TrainingLevelGQLType, orderBy=graphene.List(of_type=graphene.String),
         show_deleted=graphene.Boolean())
+    training_topic = OrderedDjangoFilterConnectionField(
+        TrainingTopicGQLType, orderBy=graphene.List(of_type=graphene.String),
+        client_mutation_id=graphene.String(), show_deleted=graphene.Boolean())
+    question_set = OrderedDjangoFilterConnectionField(
+        QuestionSetGQLType, orderBy=graphene.List(of_type=graphene.String),
+        client_mutation_id=graphene.String(), show_deleted=graphene.Boolean())
+    question = OrderedDjangoFilterConnectionField(
+        QuestionGQLType, orderBy=graphene.List(of_type=graphene.String),
+        client_mutation_id=graphene.String(), show_deleted=graphene.Boolean())
+    question_response = OrderedDjangoFilterConnectionField(
+        QuestionResponseGQLType, orderBy=graphene.List(of_type=graphene.String),
+        client_mutation_id=graphene.String(), show_deleted=graphene.Boolean())
+    training_staff = graphene.List(TrainingStaffGQLType, search=graphene.String(required=True))
     job_title = OrderedDjangoFilterConnectionField(
         JobTitleGQLType, orderBy=graphene.List(of_type=graphene.String),
         show_deleted=graphene.Boolean())
@@ -126,6 +154,7 @@ class Query(graphene.ObjectType):
         location_id=graphene.Int(),
         trainer_ids=graphene.List(graphene.UUID),
         staff_user_ids=graphene.List(graphene.UUID),
+        topic_ids=graphene.List(graphene.UUID),
     )
 
     training_summary = graphene.Field(
@@ -167,6 +196,35 @@ class Query(graphene.ObjectType):
         _check(info.context.user, TrainingConfig.gql_training_level_search_perms)
         filters = [] if kwargs.get('show_deleted') else [Q(is_deleted=False)]
         return gql_optimizer.query(TrainingLevel.objects.filter(*filters), info)
+
+    def resolve_training_topic(self, info, **kwargs):
+        _check(info.context.user, TrainingConfig.gql_topic_search_perms)
+        return gql_optimizer.query(TrainingTopic.objects.filter(*_list_filters(kwargs)), info)
+
+    def resolve_question_set(self, info, **kwargs):
+        _check(info.context.user, TrainingConfig.gql_question_set_search_perms)
+        return gql_optimizer.query(QuestionSet.objects.filter(*_list_filters(kwargs)), info)
+
+    def resolve_question(self, info, **kwargs):
+        _check(info.context.user, TrainingConfig.gql_question_set_search_perms)
+        return gql_optimizer.query(Question.objects.filter(*_list_filters(kwargs)), info)
+
+    def resolve_question_response(self, info, **kwargs):
+        _check(info.context.user, TrainingConfig.gql_question_response_search_perms)
+        responses = QuestionResponse.objects.filter(*_list_filters(kwargs))
+        return gql_optimizer.query(_in_user_districts(responses, info), info)
+
+    def resolve_training_staff(self, info, search, **kwargs):
+        user = info.context.user
+        needs = (TrainingConfig.gql_participant_create_perms, TrainingConfig.gql_assignment_create_perms,
+                 TrainingConfig.gql_trainer_create_perms)
+        if type(user) is AnonymousUser or not user.id or not any(user.has_perms(perms) for perms in needs):
+            raise PermissionDenied(_("unauthorized"))
+        return [
+            TrainingStaffGQLType(id=str(staff.id), username=staff.username,
+                                 other_names=staff.i_user.other_names, last_name=staff.i_user.last_name)
+            for staff in search_staff(search)
+        ]
 
     def resolve_job_title(self, info, **kwargs):
         _check(info.context.user, TrainingConfig.gql_job_title_search_perms)
@@ -234,6 +292,7 @@ class Query(graphene.ObjectType):
             training_id=kwargs.get('training_id'), venue=kwargs.get('venue'),
             location_id=kwargs.get('location_id'),
             trainer_ids=kwargs.get('trainer_ids'), staff_user_ids=kwargs.get('staff_user_ids'),
+            topic_ids=kwargs.get('topic_ids'),
         )
         return [TrainingConflictGQLType(**c) for c in conflicts]
 
@@ -282,6 +341,17 @@ class Mutation(graphene.ObjectType):
     create_training_level = CreateTrainingLevelMutation.Field()
     update_training_level = UpdateTrainingLevelMutation.Field()
     delete_training_level = DeleteTrainingLevelMutation.Field()
+    create_training_topic = CreateTrainingTopicMutation.Field()
+    update_training_topic = UpdateTrainingTopicMutation.Field()
+    delete_training_topic = DeleteTrainingTopicMutation.Field()
+    create_question_set = CreateQuestionSetMutation.Field()
+    update_question_set = UpdateQuestionSetMutation.Field()
+    delete_question_set = DeleteQuestionSetMutation.Field()
+    create_question = CreateQuestionMutation.Field()
+    update_question = UpdateQuestionMutation.Field()
+    delete_question = DeleteQuestionMutation.Field()
+    create_question_response = CreateQuestionResponseMutation.Field()
+    delete_question_response = DeleteQuestionResponseMutation.Field()
     create_job_title = CreateJobTitleMutation.Field()
     update_job_title = UpdateJobTitleMutation.Field()
     delete_job_title = DeleteJobTitleMutation.Field()

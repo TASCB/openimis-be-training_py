@@ -11,11 +11,13 @@ import re
 from datetime import datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
+from django.core.exceptions import ValidationError
 from django.db import transaction
-from django.db.models import Count
+from django.db.models import Count, Q
 from django.utils import timezone
 from django.utils.translation import gettext as _
 
+from core.models import User
 from core.services import BaseService
 from core.services.utils import (
     output_exception, output_result_success, model_representation, check_authentication,
@@ -29,12 +31,16 @@ from training.models import (
     TrainingAssignment, TrainingParticipant, TrainingMaterial, TrainingEvidence,
     TrainingSession, TrainingStatus, TERMINAL_STATUSES, AssignmentStatus,
     ActivityCodeSequence, ParticipantCategory, JobTitle, TrainingLevel,
+    AttendanceStatus, QuestionSetType, TrainerType,
+    TrainingTopic, QuestionSet, Question, QuestionResponse, QuestionAnswer,
 )
 from training.validations import (
     TrainingValidation, TrainingCategoryValidation, TrainerProfileValidation,
     TrainingAssignmentValidation, TrainingParticipantValidation,
     TrainingMaterialValidation, TrainingEvidenceValidation, TrainingSessionValidation,
     ParticipantCategoryValidation, JobTitleValidation, TrainingLevelValidation,
+    TrainingTopicValidation, QuestionSetValidation, QuestionValidation,
+    answer_needs_action, clean_answer,
 )
 
 logger = logging.getLogger(__name__)
@@ -131,6 +137,77 @@ class TrainingLevelService(_FalsyDefaultFixMixin, BaseService):
         return super().delete(obj_data)
 
 
+class _FalsyFlagsMixin:
+    """Keep a flag saved as False; core's pre_save resets it to its default on create and update."""
+    FALSE_FLAGS = ('is_active',)
+
+    def save_instance(self, obj_):
+        off = {name: False for name in self.FALSE_FLAGS if getattr(obj_, name) is False}
+        result = super().save_instance(obj_)
+        if off:
+            self.OBJECT_TYPE.objects.filter(id=obj_.id).update(**off)
+            result['data'].update(off)
+        return result
+
+
+class TrainingTopicService(_FalsyFlagsMixin, BaseService):
+    OBJECT_TYPE = TrainingTopic
+
+    def __init__(self, user, validation_class=TrainingTopicValidation):
+        super().__init__(user, validation_class)
+
+    @register_service_signal('training_topic_service.create')
+    def create(self, obj_data):
+        return super().create(obj_data)
+
+    @register_service_signal('training_topic_service.update')
+    def update(self, obj_data):
+        return super().update(obj_data)
+
+    @register_service_signal('training_topic_service.delete')
+    def delete(self, obj_data):
+        return super().delete(obj_data)
+
+
+class QuestionSetService(_FalsyFlagsMixin, BaseService):
+    OBJECT_TYPE = QuestionSet
+
+    def __init__(self, user, validation_class=QuestionSetValidation):
+        super().__init__(user, validation_class)
+
+    @register_service_signal('question_set_service.create')
+    def create(self, obj_data):
+        return super().create(obj_data)
+
+    @register_service_signal('question_set_service.update')
+    def update(self, obj_data):
+        return super().update(obj_data)
+
+    @register_service_signal('question_set_service.delete')
+    def delete(self, obj_data):
+        return super().delete(obj_data)
+
+
+class QuestionService(_FalsyFlagsMixin, BaseService):
+    OBJECT_TYPE = Question
+    FALSE_FLAGS = ('is_required',)
+
+    def __init__(self, user, validation_class=QuestionValidation):
+        super().__init__(user, validation_class)
+
+    @register_service_signal('question_service.create')
+    def create(self, obj_data):
+        return super().create(obj_data)
+
+    @register_service_signal('question_service.update')
+    def update(self, obj_data):
+        return super().update(obj_data)
+
+    @register_service_signal('question_service.delete')
+    def delete(self, obj_data):
+        return super().delete(obj_data)
+
+
 class JobTitleService(_FalsyDefaultFixMixin, BaseService):
     OBJECT_TYPE = JobTitle
 
@@ -205,7 +282,7 @@ class TrainingParticipantService(BaseService):
 
     @register_service_signal('training_participant_service.create')
     def create(self, obj_data):
-        return super().create(_normalized_phone_data(obj_data))
+        return super().create(_normalized_phone_data(_with_user_contacts(obj_data)))
 
     @register_service_signal('training_participant_service.update')
     def update(self, obj_data):
@@ -268,6 +345,29 @@ def normalize_phone(raw):
 def _normalized_phone_data(obj_data):
     phone = normalize_phone(obj_data.get('phone')) if obj_data.get('phone') else None
     return {**obj_data, 'phone': phone} if phone else obj_data
+
+
+def _with_user_contacts(obj_data):
+    if not obj_data.get('internal_user_id'):
+        return obj_data
+    user = User.objects.filter(id=obj_data['internal_user_id']).select_related('i_user').first()
+    account = user.i_user if user else None
+    return {
+        **obj_data,
+        'phone': obj_data.get('phone') or getattr(account, 'phone', None),
+        'email': obj_data.get('email') or getattr(account, 'email', None),
+    }
+
+
+def search_staff(search, limit=20):
+    search = (search or '').strip()
+    if len(search) < 2:
+        return []
+    staff = User.objects.filter(i_user__isnull=False, i_user__validity_to__isnull=True)
+    for word in search.split():
+        staff = staff.filter(Q(username__icontains=word) | Q(i_user__other_names__icontains=word)
+                             | Q(i_user__last_name__icontains=word))
+    return staff.select_related('i_user').order_by('i_user__other_names', 'i_user__last_name')[:limit]
 
 
 def checkin_open(session):
@@ -442,6 +542,32 @@ class TrainingService(BaseService):
 
     def __init__(self, user, validation_class=TrainingValidation):
         super().__init__(user, validation_class)
+        self._topic_ids = None
+
+    def _base_payload_adjust(self, obj_data):
+        obj_data = dict(obj_data)
+        topic_ids = obj_data.pop('topic_ids', None)
+        self._topic_ids = None if topic_ids is None else {str(topic_id) for topic_id in topic_ids}
+        return obj_data
+
+    def save_instance(self, obj_):
+        topics = self._chosen_topics()
+        if topics is not None and obj_.id and set(obj_.topics.all()) != set(topics):
+            obj_.date_updated = timezone.now()  # core refuses to save when only the topics changed
+        obj_.save(user=self.user, username=self.user.username)
+        if topics is not None:
+            obj_.topics.set(topics)
+        data = model_representation(obj_)
+        data['topics'] = [str(topic.id) for topic in data['topics']]
+        return output_result_success(dict_representation=data)
+
+    def _chosen_topics(self):
+        if self._topic_ids is None:
+            return None
+        topics = list(TrainingTopic.objects.filter(id__in=self._topic_ids, is_deleted=False))
+        if len(topics) != len(self._topic_ids):
+            raise ValidationError(_("One of the chosen topics no longer exists."))
+        return topics
 
     @register_service_signal('training_service.create')
     @transaction.atomic
@@ -647,7 +773,7 @@ class ConflictService:
 
     @check_authentication
     def check(self, *, start, end, training_id=None, venue=None, location_id=None,
-              trainer_ids=None, staff_user_ids=None):
+              trainer_ids=None, staff_user_ids=None, topic_ids=None):
         """Return a list of conflict dicts. Hard conflicts block saving."""
         if not TrainingConfig.conflict_check_enabled or not start or not end:
             return []
@@ -695,7 +821,43 @@ class ConflictService:
                 conflicts.append(self._mk('LOCATION', 'LOCATION' in hard_types, t,
                                           subject_id=str(location_id),
                                           subject=_("Location")))
+        if topic_ids:
+            conflicts += self._untrained(topic_ids, trainer_ids, staff_user_ids, 'TOPIC' in hard_types)
         return conflicts
+
+    @staticmethod
+    def _untrained(topic_ids, trainer_ids, staff_user_ids, hard):
+        topics = {topic.id: topic.name for topic in TrainingTopic.objects.filter(id__in=topic_ids).order_by('sequence')}
+        people, unlinked = {}, []
+        for user in User.objects.filter(id__in=staff_user_ids or []).select_related('i_user'):
+            people[user.id] = _staff_name(user)
+        for trainer in TrainerProfile.objects.filter(id__in=trainer_ids or []):
+            if trainer.staff_user_id:
+                people[trainer.staff_user_id] = trainer.full_name
+            elif trainer.trainer_type == TrainerType.INTERNAL:
+                unlinked.append(trainer)
+
+        trained = set(TrainingParticipant.objects.filter(
+            internal_user_id__in=people, is_deleted=False, attendance_status=AttendanceStatus.ATTENDED,
+            training__is_deleted=False, training__status__in=(TrainingStatus.COMPLETED, TrainingStatus.CLOSED),
+            training__topics__in=topics,
+        ).values_list('internal_user_id', 'training__topics'))
+
+        def warning(subject_id, label, message):
+            return {'type': 'TOPIC', 'hard': hard, 'message': message,
+                    'subject_id': str(subject_id), 'subject_label': label}
+
+        warnings = []
+        for user_id, name in people.items():
+            missing = [topic for topic_id, topic in topics.items() if (user_id, topic_id) not in trained]
+            if missing:
+                warnings.append(warning(user_id, name, _("%(name)s has no completed training on: %(topics)s.") % {
+                    'name': name, 'topics': ', '.join(missing)}))
+        for trainer in unlinked:
+            warnings.append(warning(trainer.id, trainer.full_name, _(
+                "%(name)s's trainer profile has no MIS user, so training on the topic cannot be checked.") % {
+                    'name': trainer.full_name}))
+        return warnings
 
     def check_for_training(self, training):
         """Convenience: conflict-check an existing (saved) Training using its assignments."""
@@ -706,7 +868,8 @@ class ConflictService:
         return self.check(start=training.start_datetime, end=training.end_datetime,
                           training_id=training.id, venue=training.venue,
                           location_id=training.location_id,
-                          trainer_ids=trainer_ids or None, staff_user_ids=staff_ids or None)
+                          trainer_ids=trainer_ids or None, staff_user_ids=staff_ids or None,
+                          topic_ids=list(training.topics.values_list('id', flat=True)))
 
     @staticmethod
     def _mk(ctype, hard, training, subject=None, subject_id=None, subject_label=None):
@@ -737,6 +900,109 @@ class ConflictService:
                 's': s.strftime('%Y-%m-%d %H:%M'), 'e': e.strftime('%Y-%m-%d %H:%M')}
         except Exception:
             return ""
+
+
+def _staff_name(user):
+    account = user.i_user
+    return ' '.join(filter(None, [account.other_names, account.last_name])) if account else user.username
+
+
+# ---------------------------------------------------------------------------
+# Answers to question sets
+# ---------------------------------------------------------------------------
+ANSWERS_OPEN = {
+    QuestionSetType.BASELINE: (TrainingStatus.SCHEDULED, TrainingStatus.ONGOING),
+    QuestionSetType.EVALUATION: (TrainingStatus.ONGOING, TrainingStatus.COMPLETED),
+    QuestionSetType.TRAINER_FEEDBACK: (TrainingStatus.ONGOING, TrainingStatus.COMPLETED),
+    QuestionSetType.SAFEGUARDS: (TrainingStatus.SCHEDULED, TrainingStatus.ONGOING, TrainingStatus.COMPLETED),
+}
+
+
+def checked_answers(question_set, answers):
+    """[(question, value, needs_action)] for one answer sheet; raises on a missing or impossible answer."""
+    questions = {str(q.id): q for q in question_set.questions.filter(is_deleted=False).order_by('sequence')}
+    if not questions:
+        raise ValidationError(_("This question set has no questions yet."))
+    given = {str(answer['question_id']): answer.get('value') for answer in answers or []}
+    if set(given) - set(questions):
+        raise ValidationError(_("An answer belongs to a question that is not in this set."))
+    rows = []
+    for question_id, question in questions.items():
+        try:
+            value = clean_answer(question.answer_type, question.choices, given.get(question_id))
+        except ValidationError as exc:
+            raise ValidationError(f'{question.text}: {exc.messages[0]}')
+        if value:
+            rows.append((question, value, answer_needs_action(question, value)))
+        elif question.is_required:
+            raise ValidationError(_("Answer this question: %(text)s") % {'text': question.text})
+    if not rows:
+        raise ValidationError(_("Answer at least one question."))
+    return rows
+
+
+class QuestionResponseService(BaseService):
+    OBJECT_TYPE = QuestionResponse
+
+    @register_service_signal('question_response_service.create')
+    @check_authentication
+    def create(self, obj_data):
+        try:
+            with transaction.atomic():
+                return self._record(**obj_data)
+        except Exception as exc:
+            return output_exception(model_name='QuestionResponse', method='create', exception=exc)
+
+    def _record(self, training_id, question_set_id, answers, participant_id=None, respondent_name=None):
+        training = self._training(training_id)
+        question_set = (QuestionSet.objects.select_for_update()
+                        .filter(id=question_set_id, is_deleted=False, is_active=True).first())
+        if not question_set:
+            raise ValidationError(_("This question set is not available."))
+        if training.status not in ANSWERS_OPEN[question_set.set_type]:
+            raise ValidationError(_("These questions cannot be answered while the training is %(status)s.") % {
+                'status': TrainingStatus(training.status).label})
+        if participant_id:
+            self._check_participant(training, question_set, participant_id)
+
+        response = QuestionResponse(
+            training=training, question_set=question_set, participant_id=participant_id,
+            respondent_name=(respondent_name or '').strip()[:255] or None)
+        rows = checked_answers(question_set, answers)
+        response.needs_action = any(needs_action for _question, _value, needs_action in rows)
+        result = self.save_instance(response)
+        QuestionAnswer.objects.bulk_create([
+            QuestionAnswer(response=response, question=question, value=value, needs_action=needs_action)
+            for question, value, needs_action in rows])
+        return result
+
+    def _training(self, training_id):
+        training = visible_trainings(self.user).filter(id=training_id).first()
+        if not training:
+            raise ValidationError(_("training.validation.not_found"))
+        return Training.objects.select_for_update().get(id=training.id)
+
+    @staticmethod
+    def _check_participant(training, question_set, participant_id):
+        if not TrainingParticipant.objects.filter(id=participant_id, training=training, is_deleted=False).exists():
+            raise ValidationError(_("This participant is not on this training."))
+        if QuestionResponse.objects.filter(training=training, question_set=question_set,
+                                           participant_id=participant_id, is_deleted=False).exists():
+            raise ValidationError(_("The answers of this participant are already recorded."))
+
+    @register_service_signal('question_response_service.delete')
+    @check_authentication
+    def delete(self, obj_data):
+        try:
+            with transaction.atomic():
+                response = QuestionResponse.objects.filter(id=obj_data.get('id'), is_deleted=False).first()
+                if not response:
+                    raise ValidationError(_("These answers were not found."))
+                if self._training(response.training_id).status == TrainingStatus.CLOSED:
+                    raise ValidationError(_("This training is closed, so its answers cannot be deleted."))
+                return self.delete_instance(response)
+        except Exception as exc:
+            return output_exception(model_name='QuestionResponse', method='delete', exception=exc)
 
 
 # ---------------------------------------------------------------------------

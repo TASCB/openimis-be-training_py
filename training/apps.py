@@ -163,6 +163,15 @@ DEFAULT_JOB_TITLES = [
     (63, 'TRANSPORT_OFFICER', 'Transport Officer', 'UG04'),
 ]
 
+# Community session topics named in the PSSN III Programme Operations Manual.
+DEFAULT_TOPICS = [
+    ('MATERNAL_HEALTH', 'Maternal health', 'Afya ya mama'),
+    ('CHILD_NUTRITION', 'Infant and young child nutrition', 'Lishe ya watoto wachanga na wadogo'),
+    ('ECD', 'Early childhood development', 'Malezi na makuzi ya awali ya mtoto'),
+    ('CLIMATE_CHANGE', 'Climate change and vulnerability', 'Mabadiliko ya tabianchi na mazingira hatarishi'),
+    ('FINANCIAL_LITERACY', 'Financial literacy and saving', 'Elimu ya fedha na kuweka akiba'),
+]
+
 DEFAULT_CONFIG = {
     # --- Training ---
     'gql_training_search_perms': ['210101'],
@@ -221,6 +230,20 @@ DEFAULT_CONFIG = {
     'gql_job_title_update_perms': ['211103'],
     'gql_job_title_delete_perms': ['211104'],
     'gql_staff_user_group_search_perms': ['211201'],
+    # --- Topic (2115xx) ---
+    'gql_topic_search_perms': ['211501'],
+    'gql_topic_create_perms': ['211502'],
+    'gql_topic_update_perms': ['211503'],
+    'gql_topic_delete_perms': ['211504'],
+    # --- Question set and its questions (2116xx) ---
+    'gql_question_set_search_perms': ['211601'],
+    'gql_question_set_create_perms': ['211602'],
+    'gql_question_set_update_perms': ['211603'],
+    'gql_question_set_delete_perms': ['211604'],
+    # --- Recorded answers (2117xx) ---
+    'gql_question_response_search_perms': ['211701'],
+    'gql_question_response_create_perms': ['211702'],
+    'gql_question_response_delete_perms': ['211704'],
     # --- Reports (2113xx) ---
     'gql_training_report_perms': ['211301'],
     # --- QR self check-in window (docs/QR_SESSION_ATTENDANCE.md §4.1) ---
@@ -235,12 +258,13 @@ DEFAULT_CONFIG = {
     # --- Conflict detection (configurable) ---
     'conflict_check_enabled': True,
     'conflict_hard_types': ['TRAINER', 'VENUE', 'STAFF'],
-    'conflict_soft_types': ['LOCATION'],
+    'conflict_soft_types': ['LOCATION', 'TOPIC'],
     # --- Seeding ---
     'seed_programme_areas': True,
     'seed_participant_categories': True,
     'seed_job_titles': True,
     'seed_training_levels': True,
+    'seed_topics': True,
 }
 
 ALL_RIGHTS = [
@@ -258,6 +282,9 @@ ALL_RIGHTS = [
     211401, 211402, 211403, 211404,
     211201,
     211301,
+    211501, 211502, 211503, 211504,
+    211601, 211602, 211603, 211604,
+    211701, 211702, 211704,
 ]
 
 
@@ -312,6 +339,17 @@ class TrainingConfig(AppConfig):
     gql_job_title_delete_perms = []
     gql_staff_user_group_search_perms = []
     gql_training_report_perms = []
+    gql_topic_search_perms = []
+    gql_topic_create_perms = []
+    gql_topic_update_perms = []
+    gql_topic_delete_perms = []
+    gql_question_set_search_perms = []
+    gql_question_set_create_perms = []
+    gql_question_set_update_perms = []
+    gql_question_set_delete_perms = []
+    gql_question_response_search_perms = []
+    gql_question_response_create_perms = []
+    gql_question_response_delete_perms = []
     # behaviour
     checkin_auto_open_on_session_date = True
     checkin_timezone = 'Africa/Dar_es_Salaam'
@@ -326,6 +364,7 @@ class TrainingConfig(AppConfig):
     seed_participant_categories = True
     seed_job_titles = True
     seed_training_levels = True
+    seed_topics = True
 
     def ready(self):
         from core.models import ModuleConfiguration
@@ -367,6 +406,11 @@ def on_post_migrate(sender, **kwargs):
             _seed_training_levels(apps)
     except Exception as exc:
         logger.warning("training: training-level seeding skipped (%s)", exc)
+    try:
+        if TrainingConfig.seed_topics:
+            _seed_topics(apps)
+    except Exception as exc:
+        logger.warning("training: topic seeding skipped (%s)", exc)
 
 
 def _seed_admin_rights(apps):
@@ -391,6 +435,20 @@ def _seed_programme_areas(apps):
             TrainingCategory.objects.create(
                 id=uuid.uuid4(), code=code, name=name, is_active=True, version=1,
                 user_created_id=admin.id, user_updated_id=admin.id,
+            )
+
+
+def _seed_topics(apps):
+    TrainingTopic = apps.get_model('training', 'TrainingTopic')
+    User = apps.get_model('core', 'User')
+    admin = User.objects.order_by('id').first()
+    if not admin:
+        return
+    for sequence, (code, name, name_sw) in enumerate(DEFAULT_TOPICS, start=1):
+        if not TrainingTopic.objects.filter(code=code).exists():
+            TrainingTopic.objects.create(
+                id=uuid.uuid4(), code=code, name=name, name_sw=name_sw, sequence=sequence,
+                is_active=True, version=1, user_created_id=admin.id, user_updated_id=admin.id,
             )
 
 

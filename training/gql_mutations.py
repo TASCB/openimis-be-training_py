@@ -24,16 +24,19 @@ from training.models import (
     ParticipantCategory, ParticipantCategoryMutation,
     JobTitle, JobTitleMutation,
     TrainingLevel, TrainingLevelMutation,
+    TrainingTopic, TrainingTopicMutation, QuestionSet, QuestionSetMutation,
+    Question, QuestionMutation, QuestionResponse, QuestionResponseMutation,
     TrainingMutation, TrainingCategoryMutation, TrainerProfileMutation,
     TrainingAssignmentMutation, TrainingParticipantMutation, TrainingSessionMutation,
     TrainerType, AssignmentRole, AssignmentStatus,
-    AttendanceStatus, Gender,
+    AttendanceStatus, Gender, QuestionSetType, AnswerType,
 )
 from training.services import (
     TrainingService, TrainingCategoryService, TrainerProfileService,
     TrainingAssignmentService, TrainingParticipantService, TrainingSessionService,
     TrainingMaterialService, TrainingEvidenceService, ConflictService,
     ParticipantCategoryService, JobTitleService, TrainingLevelService,
+    TrainingTopicService, QuestionSetService, QuestionService, QuestionResponseService,
 )
 
 
@@ -46,6 +49,8 @@ AssignmentRoleEnum = _gql_enum('AssignmentRoleInput', AssignmentRole)
 AssignmentStatusEnum = _gql_enum('AssignmentStatusInput', AssignmentStatus)
 AttendanceStatusEnum = _gql_enum('AttendanceStatusInput', AttendanceStatus)
 GenderEnum = _gql_enum('GenderInput', Gender)
+QuestionSetTypeEnum = _gql_enum('QuestionSetTypeInput', QuestionSetType)
+AnswerTypeEnum = _gql_enum('AnswerTypeInput', AnswerType)
 
 
 def _strip_client(data):
@@ -66,6 +71,7 @@ class CreateTrainingInput(OpenIMISMutation.Input):
     description = graphene.String(required=False)
     category_id = graphene.UUID(required=False)
     level_id = graphene.UUID(required=False)
+    topic_ids = graphene.List(graphene.UUID, required=False)
     start_datetime = graphene.DateTime(required=True)
     end_datetime = graphene.DateTime(required=True)
     venue = graphene.String(required=False)
@@ -93,7 +99,7 @@ def _enforce_training_conflicts(user, data):
         start=data.get('start_datetime'), end=data.get('end_datetime'),
         training_id=data.get('id'), venue=data.get('venue'),
         location_id=data.get('location_id'),
-        trainer_ids=trainer_ids, staff_user_ids=staff_ids,
+        trainer_ids=trainer_ids, staff_user_ids=staff_ids, topic_ids=data.get('topic_ids'),
     )
     hard = [c for c in conflicts if c['hard']]
     if hard:
@@ -420,6 +426,272 @@ class DeleteTrainingCategoryMutation(BaseHistoryModelDeleteMutationMixin, BaseMu
     @classmethod
     def _mutate(cls, user, **data):
         return _crud_delete(user, data, TrainingCategoryService)
+
+    class Input(OpenIMISMutation.Input):
+        ids = graphene.List(graphene.UUID)
+
+
+# --- TrainingTopic ---
+class CreateTrainingTopicInput(OpenIMISMutation.Input):
+    code = graphene.String(required=True)
+    name = graphene.String(required=True)
+    name_sw = graphene.String(required=False)
+    description = graphene.String(required=False)
+    sequence = graphene.Int(required=False)
+    is_active = graphene.Boolean(required=False)
+
+
+class CreateTrainingTopicMutation(BaseHistoryModelCreateMutationMixin, BaseMutation):
+    _mutation_module = "training"
+    _mutation_class = "CreateTrainingTopicMutation"
+
+    @classmethod
+    def _validate_mutation(cls, user, **data):
+        super()._validate_mutation(user, **data)
+        if not user.has_perms(TrainingConfig.gql_topic_create_perms):
+            raise PermissionDenied(_("unauthorized"))
+
+    @classmethod
+    def _mutate(cls, user, **data):
+        return _crud_create(user, data, TrainingTopicService, TrainingTopic,
+                            TrainingTopicMutation, 'training_topic')
+
+    class Input(CreateTrainingTopicInput):
+        pass
+
+
+class UpdateTrainingTopicMutation(BaseHistoryModelUpdateMutationMixin, BaseMutation):
+    _mutation_module = "training"
+    _mutation_class = "UpdateTrainingTopicMutation"
+    _model = TrainingTopic
+
+    @classmethod
+    def _validate_mutation(cls, user, **data):
+        super()._validate_mutation(user, **data)
+        if not user.has_perms(TrainingConfig.gql_topic_update_perms):
+            raise PermissionDenied(_("unauthorized"))
+
+    @classmethod
+    def _mutate(cls, user, **data):
+        return _crud_update(user, data, TrainingTopicService, TrainingTopic,
+                            TrainingTopicMutation, 'training_topic')
+
+    class Input(CreateTrainingTopicInput):
+        id = graphene.UUID(required=True)
+        code = graphene.String(required=False)
+        name = graphene.String(required=False)
+
+
+class DeleteTrainingTopicMutation(BaseHistoryModelDeleteMutationMixin, BaseMutation):
+    _mutation_module = "training"
+    _mutation_class = "DeleteTrainingTopicMutation"
+    _model = TrainingTopic
+
+    @classmethod
+    def _validate_mutation(cls, user, **data):
+        super()._validate_mutation(user, **data)
+        if not user.has_perms(TrainingConfig.gql_topic_delete_perms):
+            raise PermissionDenied(_("unauthorized"))
+
+    @classmethod
+    def _mutate(cls, user, **data):
+        return _crud_delete(user, data, TrainingTopicService)
+
+    class Input(OpenIMISMutation.Input):
+        ids = graphene.List(graphene.UUID)
+
+
+# --- QuestionSet ---
+class CreateQuestionSetInput(OpenIMISMutation.Input):
+    code = graphene.String(required=True)
+    name = graphene.String(required=True)
+    name_sw = graphene.String(required=False)
+    set_type = graphene.Field(QuestionSetTypeEnum, required=True)
+    description = graphene.String(required=False)
+    is_active = graphene.Boolean(required=False)
+
+
+class CreateQuestionSetMutation(BaseHistoryModelCreateMutationMixin, BaseMutation):
+    _mutation_module = "training"
+    _mutation_class = "CreateQuestionSetMutation"
+
+    @classmethod
+    def _validate_mutation(cls, user, **data):
+        super()._validate_mutation(user, **data)
+        if not user.has_perms(TrainingConfig.gql_question_set_create_perms):
+            raise PermissionDenied(_("unauthorized"))
+
+    @classmethod
+    def _mutate(cls, user, **data):
+        return _crud_create(user, data, QuestionSetService, QuestionSet,
+                            QuestionSetMutation, 'question_set')
+
+    class Input(CreateQuestionSetInput):
+        pass
+
+
+class UpdateQuestionSetMutation(BaseHistoryModelUpdateMutationMixin, BaseMutation):
+    _mutation_module = "training"
+    _mutation_class = "UpdateQuestionSetMutation"
+    _model = QuestionSet
+
+    @classmethod
+    def _validate_mutation(cls, user, **data):
+        super()._validate_mutation(user, **data)
+        if not user.has_perms(TrainingConfig.gql_question_set_update_perms):
+            raise PermissionDenied(_("unauthorized"))
+
+    @classmethod
+    def _mutate(cls, user, **data):
+        return _crud_update(user, data, QuestionSetService, QuestionSet,
+                            QuestionSetMutation, 'question_set')
+
+    class Input(CreateQuestionSetInput):
+        id = graphene.UUID(required=True)
+        code = graphene.String(required=False)
+        name = graphene.String(required=False)
+        set_type = graphene.Field(QuestionSetTypeEnum, required=False)
+
+
+class DeleteQuestionSetMutation(BaseHistoryModelDeleteMutationMixin, BaseMutation):
+    _mutation_module = "training"
+    _mutation_class = "DeleteQuestionSetMutation"
+    _model = QuestionSet
+
+    @classmethod
+    def _validate_mutation(cls, user, **data):
+        super()._validate_mutation(user, **data)
+        if not user.has_perms(TrainingConfig.gql_question_set_delete_perms):
+            raise PermissionDenied(_("unauthorized"))
+
+    @classmethod
+    def _mutate(cls, user, **data):
+        return _crud_delete(user, data, QuestionSetService)
+
+    class Input(OpenIMISMutation.Input):
+        ids = graphene.List(graphene.UUID)
+
+
+# --- Question ---
+class CreateQuestionInput(OpenIMISMutation.Input):
+    question_set_id = graphene.UUID(required=True)
+    sequence = graphene.Int(required=False)
+    text = graphene.String(required=True)
+    text_sw = graphene.String(required=False)
+    answer_type = graphene.Field(AnswerTypeEnum, required=True)
+    choices = graphene.List(graphene.String, required=False)
+    is_required = graphene.Boolean(required=False)
+    action_answer = graphene.String(required=False)
+
+
+class CreateQuestionMutation(BaseHistoryModelCreateMutationMixin, BaseMutation):
+    _mutation_module = "training"
+    _mutation_class = "CreateQuestionMutation"
+
+    @classmethod
+    def _validate_mutation(cls, user, **data):
+        super()._validate_mutation(user, **data)
+        if not user.has_perms(TrainingConfig.gql_question_set_update_perms):
+            raise PermissionDenied(_("unauthorized"))
+
+    @classmethod
+    def _mutate(cls, user, **data):
+        return _crud_create(user, data, QuestionService, Question,
+                            QuestionMutation, 'question')
+
+    class Input(CreateQuestionInput):
+        pass
+
+
+class UpdateQuestionMutation(BaseHistoryModelUpdateMutationMixin, BaseMutation):
+    _mutation_module = "training"
+    _mutation_class = "UpdateQuestionMutation"
+    _model = Question
+
+    @classmethod
+    def _validate_mutation(cls, user, **data):
+        super()._validate_mutation(user, **data)
+        if not user.has_perms(TrainingConfig.gql_question_set_update_perms):
+            raise PermissionDenied(_("unauthorized"))
+
+    @classmethod
+    def _mutate(cls, user, **data):
+        return _crud_update(user, data, QuestionService, Question,
+                            QuestionMutation, 'question')
+
+    class Input(CreateQuestionInput):
+        id = graphene.UUID(required=True)
+        question_set_id = graphene.UUID(required=False)
+        text = graphene.String(required=False)
+        answer_type = graphene.Field(AnswerTypeEnum, required=False)
+
+
+class DeleteQuestionMutation(BaseHistoryModelDeleteMutationMixin, BaseMutation):
+    _mutation_module = "training"
+    _mutation_class = "DeleteQuestionMutation"
+    _model = Question
+
+    @classmethod
+    def _validate_mutation(cls, user, **data):
+        super()._validate_mutation(user, **data)
+        if not user.has_perms(TrainingConfig.gql_question_set_update_perms):
+            raise PermissionDenied(_("unauthorized"))
+
+    @classmethod
+    def _mutate(cls, user, **data):
+        return _crud_delete(user, data, QuestionService)
+
+    class Input(OpenIMISMutation.Input):
+        ids = graphene.List(graphene.UUID)
+
+
+# --- QuestionResponse ---
+class QuestionAnswerInput(graphene.InputObjectType):
+    question_id = graphene.UUID(required=True)
+    value = graphene.String(required=False)
+
+
+class CreateQuestionResponseInput(OpenIMISMutation.Input):
+    training_id = graphene.UUID(required=True)
+    question_set_id = graphene.UUID(required=True)
+    participant_id = graphene.UUID(required=False)
+    respondent_name = graphene.String(required=False)
+    answers = graphene.List(graphene.NonNull(QuestionAnswerInput), required=True)
+
+
+class CreateQuestionResponseMutation(BaseHistoryModelCreateMutationMixin, BaseMutation):
+    _mutation_module = "training"
+    _mutation_class = "CreateQuestionResponseMutation"
+
+    @classmethod
+    def _validate_mutation(cls, user, **data):
+        super()._validate_mutation(user, **data)
+        if not user.has_perms(TrainingConfig.gql_question_response_create_perms):
+            raise PermissionDenied(_("unauthorized"))
+
+    @classmethod
+    def _mutate(cls, user, **data):
+        return _crud_create(user, data, QuestionResponseService, QuestionResponse,
+                            QuestionResponseMutation, 'question_response')
+
+    class Input(CreateQuestionResponseInput):
+        pass
+
+
+class DeleteQuestionResponseMutation(BaseHistoryModelDeleteMutationMixin, BaseMutation):
+    _mutation_module = "training"
+    _mutation_class = "DeleteQuestionResponseMutation"
+    _model = QuestionResponse
+
+    @classmethod
+    def _validate_mutation(cls, user, **data):
+        super()._validate_mutation(user, **data)
+        if not user.has_perms(TrainingConfig.gql_question_response_delete_perms):
+            raise PermissionDenied(_("unauthorized"))
+
+    @classmethod
+    def _mutate(cls, user, **data):
+        return _crud_delete(user, data, QuestionResponseService)
 
     class Input(OpenIMISMutation.Input):
         ids = graphene.List(graphene.UUID)
